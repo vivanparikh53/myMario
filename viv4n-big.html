@@ -1,0 +1,395 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Viv4n — Block & Craft (Prototype)</title>
+<style>
+  html,body{height:100%;margin:0;background:#87ceeb;font-family:Arial, Helvetica, sans-serif;}
+  canvas{display:block; background: linear-gradient(#87ceeb,#7ec0ea 60%);}
+  #hint{position:fixed;left:10px;top:10px;color:#060;width:calc(100% - 20px);font-weight:700;text-shadow:0 1px 0 #fff;}
+  #ui { position:fixed; left:10px; bottom:10px; right:10px; display:flex; gap:10px; align-items:center; pointer-events:none;}
+  .inv { background:rgba(0,0,0,0.5); color:#fff; padding:8px 12px; border-radius:8px; pointer-events:auto; }
+  #craftMenu { position:fixed; left:50%; top:50%; transform:translate(-50%,-50%); background:rgba(255,255,255,0.96); padding:12px; border-radius:10px; display:none; min-width:320px; box-shadow:0 8px 30px rgba(0,0,0,0.4); }
+  .recipe{display:flex; justify-content:space-between; padding:8px; border-bottom:1px solid #eee;}
+  button{cursor:pointer}
+  .billboard{position:fixed; right:10px; top:10px; text-align:right; pointer-events:none}
+  .billboard div{background:rgba(255,255,255,0.9); padding:6px 10px; border-radius:6px; font-weight:700; margin-bottom:6px}
+</style>
+</head>
+<body>
+<div id="hint">Controls: ← → / A D = Move • Space = Jump • E = Chop (near trees) • C = Craft • Pickups auto-collect</div>
+<div class="billboard">
+  <div style="font-family:'Comic Sans MS',cursive;">Totally built by ChatGPT</div>
+  <div style="font-family:'Comic Sans MS',cursive;color:#d22">Made by Viv4n!</div>
+</div>
+
+<canvas id="game"></canvas>
+
+<div id="ui">
+  <div class="inv" id="invUI">Inventory: </div>
+  <div style="flex:1"></div>
+  <div class="inv" id="status">Wood: 0 • Plank: 0</div>
+</div>
+
+<div id="craftMenu">
+  <h3 style="margin:0 0 8px 0">Crafting</h3>
+  <div class="recipe">
+    <div>Plank (craft 4)</div>
+    <div>
+      <button onclick="craft('plank')">Craft</button>
+      <div style="font-size:12px;color:#444">Requires: 1 Wood</div>
+    </div>
+  </div>
+  <div class="recipe">
+    <div>Stick (craft 2)</div>
+    <div>
+      <button onclick="craft('stick')">Craft</button>
+      <div style="font-size:12px;color:#444">Requires: 1 Plank</div>
+    </div>
+  </div>
+  <div style="text-align:right;margin-top:8px;">
+    <button onclick="toggleCraft()">Close</button>
+  </div>
+</div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  let W = canvas.width = Math.min(window.innerWidth, 1280);
+  let H = canvas.height = Math.min(window.innerHeight, 780);
+  window.addEventListener('resize',()=>{W=canvas.width=window.innerWidth; H=canvas.height=window.innerHeight;});
+
+  // --- Game state
+  const GRAV = 0.8;
+  const groundY = H - 140;
+  const player = {x:200, y:groundY - 60, w:40, h:60, vx:0, vy:0, speed:4.5, onGround:true, facing:1};
+  let offsetX = 0; // camera offset (player-centered)
+  let seedGenX = 0;
+
+  // world arrays
+  const tiles = []; // ground blocks (x)
+  const trees = []; // {x, y, hp}
+  const pickups = []; // {x, y, type}
+  const npcs = []; // villagers
+  const animals = []; // pigs cows chickens
+  const clouds = [];
+
+  // inventory
+  const inventory = {wood:0, plank:0, stick:0};
+
+  // input
+  const keys = {};
+  window.addEventListener('keydown', e => { keys[e.key] = true; if(e.key==='c' || e.key==='C') toggleCraft(); });
+  window.addEventListener('keyup', e => keys[e.key]=false);
+
+  // spawn initial ground
+  function genInitial(n) {
+    for(let i=0;i<n;i++){ tiles.push(i*64); }
+    seedGenX = n*64;
+    // scatter trees and animals
+    for(let i=5;i< n; i+=Math.floor(3 + Math.random()*6)) {
+      if(Math.random()<0.7) createTree(i*64 + 24);
+      if(Math.random()<0.25) createAnimal(i*64 + 30);
+      if(Math.random()<0.12) createVillager(i*64 + 10);
+    }
+    // clouds
+    for(let i=0;i<10;i++) clouds.push({x: Math.random()*1600, y: 30 + Math.random()*120, w:120 + Math.random()*80});
+  }
+  genInitial(50);
+
+  function createTree(x) {
+    // trunk top y on ground
+    const y = groundY - 64; // top of trunk base
+    trees.push({x:x, y:y, hp:3 + Math.floor(Math.random()*3)});
+  }
+  function createAnimal(x) {
+    const type = ['pig','cow','chicken'][Math.floor(Math.random()*3)];
+    animals.push({x:x, y:groundY - 48, w:40, h:type==='cow'?60:40, type, dir: Math.random()>0.5?1:-1, t:Math.random()*100});
+  }
+  function createVillager(x) {
+    npcs.push({x:x, y:groundY - 60, w:36, h:60, color: randomVillagerColor(), dir:Math.random()>0.5?1:-1, t:Math.random()*100});
+  }
+  function randomVillagerColor(){
+    const palettes = ['#8B4513','#A0522D','#CD853F','#D2691E','#B08B4F'];
+    return palettes[Math.floor(Math.random()*palettes.length)];
+  }
+
+  // pickups spawn when trees die
+  function spawnPickup(x, y, type) {
+    pickups.push({x:x, y:y, w:18, h:18, type, vy: -3 + Math.random()*-1});
+  }
+
+  // crafting menu
+  const craftMenu = document.getElementById('craftMenu');
+  function toggleCraft(){ craftMenu.style.display = craftMenu.style.display === 'block' ? 'none' : 'block'; }
+  window.toggleCraft = toggleCraft;
+  function craft(name){
+    if(name==='plank'){
+      if(inventory.wood >= 1){ inventory.wood -=1; inventory.plank +=4; updateUI(); }
+      else alert('Need 1 wood');
+    } else if(name==='stick'){
+      if(inventory.plank >=1){ inventory.plank -=1; inventory.stick +=2; updateUI(); }
+      else alert('Need 1 plank');
+    }
+  }
+  window.craft = craft;
+
+  // UI update
+  const invUI = document.getElementById('invUI');
+  const status = document.getElementById('status');
+  function updateUI(){
+    invUI.innerHTML = 'Inventory: Wood x' + inventory.wood + ' • Plank x' + inventory.plank + ' • Stick x' + inventory.stick;
+    status.innerText = `Wood: ${inventory.wood} • Plank: ${inventory.plank}`;
+  }
+  updateUI();
+
+  // helper: rectangle collision
+  function rectColl(a,b){ return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y; }
+
+  // chopping: press E near tree to reduce hp
+  function tryChop() {
+    for(let i=0;i<trees.length;i++){
+      const t = trees[i];
+      const treeRect = {x: t.x - offsetX, y: t.y, w: 48, h: 96};
+      const playerRect = {x: player.x - offsetX, y: player.y, w: player.w, h: player.h};
+      // check near in world coords
+      const dist = Math.abs((t.x) - (player.x));
+      if(dist < 60 && Math.abs(player.y - t.y) < 40){
+        t.hp -= 1;
+        spawnPickup(t.x + Math.random()*20 - 10, t.y, 'wood');
+        if(t.hp <= 0){
+          // collapse, drop 1-3 wood
+          const drops = 1 + Math.floor(Math.random()*3);
+          for(let d=0; d<drops; d++) spawnPickup(t.x + Math.random()*30 - 10, t.y, 'wood');
+          trees.splice(i,1);
+        }
+        updateUI();
+        return;
+      }
+    }
+  }
+
+  // pickups auto-collect when player is near (in world coords)
+  function collectPickups() {
+    for(let i= pickups.length-1; i>=0; i--){
+      const p = pickups[i];
+      // move pickups a bit (gravity)
+      p.vy += 0.15;
+      p.y += p.vy;
+      // if on ground, vy=0
+      if(p.y > groundY - 18) { p.y = groundY - 18; p.vy = 0; }
+      // distance to player
+      const dx = p.x - player.x;
+      const dy = p.y - player.y;
+      if(Math.hypot(dx,dy) < 36){
+        // pick up
+        if(p.type === 'wood') inventory.wood += 1;
+        updateUI();
+        pickups.splice(i,1);
+      }
+    }
+  }
+
+  // spawn more world as player moves forward
+  function generateAhead() {
+    const genEdge = seedGenX;
+    // if player passes genEdge - 500, create more
+    if(player.x + 800 > genEdge){
+      // generate 30 tiles
+      for(let i=0;i<30;i++){
+        tiles.push(seedGenX);
+        if(Math.random()<0.14) createTree(seedGenX + 24);
+        if(Math.random()<0.12) createAnimal(seedGenX + 30);
+        if(Math.random()<0.06) createVillager(seedGenX + 10);
+        seedGenX += 64;
+      }
+    }
+  }
+
+  // mouse aim & (optional) shooting - keep simple: press F to throw an axe (not necessary)
+  window.addEventListener('keypress', e => {
+    if(e.key === 'e' || e.key === 'E') tryChop();
+  });
+
+  // simple movement + physics
+  let lastTime = 0;
+  function gameLoop(ts){
+    const dt = (ts - lastTime) / 16.666; lastTime = ts;
+    // input
+    let moving=false;
+    if(keys['ArrowLeft'] || keys['a'] || keys['A']) { player.vx = -player.speed; player.facing=-1; moving=true; }
+    else if(keys['ArrowRight'] || keys['d'] || keys['D']) { player.vx = player.speed; player.facing=1; moving=true; }
+    else { player.vx = 0; }
+    if((keys[' '] || keys['Spacebar'] || keys['Space']) && player.onGround){ player.vy = -14; player.onGround=false; }
+
+    // physics
+    player.vy += GRAV;
+    player.x += player.vx * dt;
+    player.y += player.vy * dt;
+    // ground collision
+    if(player.y + player.h > groundY){
+      player.y = groundY - player.h;
+      player.vy = 0;
+      player.onGround = true;
+    }
+
+    // camera follow (center player)
+    offsetX = player.x - W/3; if(offsetX < 0) offsetX = 0;
+
+    // NPC / animals walk
+    npcs.forEach(n => {
+      if(Math.random() < 0.004) n.dir *= -1;
+      n.x += 0.3 * n.dir;
+    });
+    animals.forEach(a => {
+      a.t += 0.01;
+      if(Math.random() < 0.006) a.dir *= -1;
+      a.x += a.dir * (a.type==='cow' ? 0.25 : 0.35);
+    });
+
+    // pickups collect
+    collectPickups();
+
+    // generate world further
+    generateAhead();
+
+    // draw everything
+    drawAll();
+
+    requestAnimationFrame(gameLoop);
+  }
+
+  // drawing routines
+  function drawAll(){
+    // background sky gradient (already canvas CSS but also fill)
+    ctx.clearRect(0,0,W,H);
+
+    // clouds
+    clouds.forEach(c=>{
+      c.x -= 0.25;
+      if(c.x + c.w < offsetX - 200) c.x = offsetX + W + Math.random()*300;
+      // draw cloud as two circles
+      ctx.fillStyle = 'rgba(255,255,255,0.9)';
+      ctx.beginPath();
+      ctx.ellipse(c.x - offsetX, c.y, c.w*0.6, c.h*0.6, 0, 0, Math.PI*2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.ellipse(c.x - offsetX + (c.w*0.4), c.y + 6, c.w*0.45, c.h*0.45, 0, 0, Math.PI*2);
+      ctx.fill();
+    });
+
+    // ground tiles (simple green rectangles)
+    tiles.forEach(x => {
+      const sx = x - offsetX;
+      if(sx > -200 && sx < W + 200){
+        ctx.fillStyle = '#2e8b57';
+        ctx.fillRect(sx, groundY, 64, H - groundY);
+        // dirt edge
+        ctx.fillStyle = '#8B5A2B';
+        ctx.fillRect(sx, groundY + 12, 64, 16);
+      }
+    });
+
+    // trees
+    trees.forEach(t => {
+      const sx = t.x - offsetX;
+      // trunk
+      ctx.fillStyle = '#6b3b1a';
+      ctx.fillRect(sx + 18, t.y + 40, 10, 40);
+      // leaves
+      ctx.fillStyle = '#2aa64f';
+      ctx.beginPath();
+      ctx.ellipse(sx + 24, t.y + 20, 36, 36, 0, 0, Math.PI*2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.ellipse(sx - 4, t.y + 30, 28, 28, 0, 0, Math.PI*2);
+      ctx.fill();
+      // hp indicator small
+      if(t.hp < 5){
+        ctx.fillStyle = '#000';
+        ctx.font = '12px Arial';
+        ctx.fillText('hp:' + t.hp, sx + 6, t.y + 78);
+      }
+    });
+
+    // pickups
+    pickups.forEach(p => {
+      const sx = p.x - offsetX;
+      if(p.type === 'wood'){ ctx.fillStyle = '#d6a35a'; ctx.fillRect(sx, p.y, p.w, p.h); }
+      // slight float
+    });
+
+    // villagers (more noticeable: clothing and head)
+    npcs.forEach(n => {
+      const sx = n.x - offsetX;
+      // body
+      ctx.fillStyle = n.color;
+      ctx.fillRect(sx, n.y, n.w, n.h);
+      // head
+      ctx.fillStyle = '#ffdbac';
+      ctx.fillRect(sx + 6, n.y - 18, n.w - 12, 18);
+      // hat
+      ctx.fillStyle = '#444';
+      ctx.fillRect(sx + 4, n.y - 24, n.w - 8, 6);
+      // name label
+      ctx.fillStyle = 'black'; ctx.font = '12px Arial';
+      ctx.fillText('Villager', sx, n.y - 30);
+    });
+
+    // animals
+    animals.forEach(a => {
+      const sx = a.x - offsetX;
+      if(a.type === 'pig') ctx.fillStyle = '#ff9fb0';
+      else if(a.type === 'cow') ctx.fillStyle = '#fff3e0';
+      else ctx.fillStyle = '#ffe680'; // chicken
+      ctx.fillRect(sx, a.y, a.w, a.h);
+      ctx.fillStyle = '#000'; ctx.font = '11px Arial';
+      ctx.fillText(a.type, sx, a.y - 6);
+    });
+
+    // player (colorful + cargo + tee + shoes)
+    const px = player.x - offsetX;
+    // shadow
+    ctx.fillStyle = 'rgba(0,0,0,0.15)';
+    ctx.fillRect(px + 4, player.y + player.h + 4, player.w - 8, 6);
+    // pants
+    ctx.fillStyle = '#000';
+    ctx.fillRect(px, player.y + 30, player.w, 30);
+    // shirt
+    ctx.fillStyle = '#d62828';
+    ctx.fillRect(px, player.y, player.w, 30);
+    // head
+    ctx.fillStyle = '#ffdbac';
+    ctx.fillRect(px + 8, player.y - 18, player.w - 16, 18);
+    // shoes (jordans-ish)
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(px + 2, player.y + 56, 16, 6);
+    ctx.fillRect(px + 22, player.y + 56, 16, 6);
+
+    // player name label
+    ctx.fillStyle = '#111'; ctx.font = 'bold 14px Arial'; ctx.fillText('Viv4n!', px, player.y - 24);
+
+    // HUD: inventory bottom left
+    ctx.fillStyle = 'rgba(0,0,0,0.4)'; ctx.fillRect(12, H - 60, 260, 44);
+    ctx.fillStyle = '#fff'; ctx.font='14px Arial';
+    ctx.fillText('Wood: ' + inventory.wood + '  Plank: ' + inventory.plank + '  Stick: ' + inventory.stick, 22, H - 34);
+
+    // small hint
+    ctx.fillStyle = 'rgba(255,255,255,0.85)'; ctx.font='12px Arial';
+    ctx.fillText('Press E near a tree to chop • C opens crafting', W - 380, H - 20);
+  }
+
+  // start loop
+  requestAnimationFrame(gameLoop);
+
+  // small debug console for errors
+  window.onerror = function(msg, src, line){
+    alert('Game error: ' + msg + ' (line ' + line + ')');
+  };
+
+})();
+</script>
+</body>
+</html>
